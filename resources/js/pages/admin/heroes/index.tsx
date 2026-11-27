@@ -1,5 +1,7 @@
-import { Head } from '@inertiajs/react';
+import { Head, Link, router } from '@inertiajs/react';
+import { useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
 import { index as adminHeroes } from '@/routes/admin/heroes';
 
 interface Translation {
@@ -7,6 +9,11 @@ interface Translation {
     name: string | null;
     summary: string | null;
     biography: string | null;
+}
+
+interface CategorySummary {
+    slug: string;
+    translations: { locale: string; name: string }[];
 }
 
 interface HeroRow {
@@ -17,6 +24,7 @@ interface HeroRow {
     death_year: number | null;
     is_alive: boolean;
     translations: Translation[];
+    category: CategorySummary | null;
 }
 
 interface Props {
@@ -26,7 +34,23 @@ interface Props {
         current_page: number;
         last_page: number;
     };
+    filters: {
+        status: string | null;
+        category: string | null;
+        search: string | null;
+    };
+    categories: { slug: string; name: string }[];
+    counts: Record<string, number>;
 }
+
+const STATUSES = ['draft', 'pending_review', 'published', 'archived'] as const;
+
+const STATUS_LABELS: Record<string, string> = {
+    draft: 'Brouillons',
+    pending_review: 'A relire',
+    published: 'Publiees',
+    archived: 'Archivees',
+};
 
 const LOCALES = ['fr', 'ar', 'zgh', 'en'] as const;
 
@@ -37,7 +61,6 @@ const LOCALE_LABELS: Record<string, string> = {
     en: 'EN',
 };
 
-/** Le nom dans la langue demandee, avec repli sur le francais. */
 function nameOf(hero: HeroRow): string {
     const translations = hero.translations ?? [];
 
@@ -45,6 +68,16 @@ function nameOf(hero: HeroRow): string {
         translations.find((t) => t.locale === 'fr')?.name ??
         translations.find((t) => t.name)?.name ??
         hero.slug
+    );
+}
+
+function categoryOf(hero: HeroRow): string {
+    const translations = hero.category?.translations ?? [];
+
+    return (
+        translations.find((t) => t.locale === 'fr')?.name ??
+        translations[0]?.name ??
+        '—'
     );
 }
 
@@ -56,7 +89,42 @@ function years(hero: HeroRow): string {
         : `${hero.birth_year} – ${hero.death_year ?? '?'}`;
 }
 
-export default function HeroesIndex({ heroes }: Props) {
+export default function HeroesIndex({ heroes, filters, categories, counts }: Props) {
+    const [search, setSearch] = useState(filters.search ?? '');
+    const isFirstRender = useRef(true);
+
+    /**
+     * On attend que la frappe se calme avant d'interroger le serveur :
+     * sans ce delai, « Mernissi » enverrait huit requetes.
+     */
+    useEffect(() => {
+        if (isFirstRender.current) {
+            isFirstRender.current = false;
+
+            return;
+        }
+
+        const timer = setTimeout(() => {
+            router.get(
+                adminHeroes().url,
+                { ...queryFrom(filters), search: search || undefined },
+                { preserveState: true, preserveScroll: true, replace: true },
+            );
+        }, 350);
+
+        return () => clearTimeout(timer);
+    }, [search]);
+
+    function applyFilter(key: 'status' | 'category', value: string | null) {
+        router.get(
+            adminHeroes().url,
+            { ...queryFrom(filters), [key]: value || undefined },
+            { preserveState: true, preserveScroll: true },
+        );
+    }
+
+    const hasFilters = Boolean(filters.status || filters.category || filters.search);
+
     return (
         <>
             <Head title="Fiches" />
@@ -65,13 +133,62 @@ export default function HeroesIndex({ heroes }: Props) {
                 <div>
                     <h1 className="text-xl font-semibold">Fiches</h1>
                     <p className="text-sm text-muted-foreground">
-                        {heroes.total} figures, des brouillons aux fiches publiees.
+                        {heroes.total} figure{heroes.total > 1 ? 's' : ''}
+                        {hasFilters ? ' pour ces filtres' : ' au total'}.
                     </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                    <FilterPill
+                        active={!filters.status}
+                        onClick={() => applyFilter('status', null)}
+                    >
+                        Toutes
+                    </FilterPill>
+
+                    {STATUSES.map((status) => (
+                        <FilterPill
+                            key={status}
+                            active={filters.status === status}
+                            onClick={() => applyFilter('status', status)}
+                        >
+                            {STATUS_LABELS[status]}
+                            {counts[status] ? (
+                                <span className="ml-1.5 opacity-70">{counts[status]}</span>
+                            ) : null}
+                        </FilterPill>
+                    ))}
+
+                    <div className="ml-auto flex items-center gap-2">
+                        <select
+                            value={filters.category ?? ''}
+                            onChange={(event) =>
+                                applyFilter('category', event.target.value || null)
+                            }
+                            className="h-9 rounded-lg border border-input bg-background px-3 text-sm"
+                        >
+                            <option value="">Toutes categories</option>
+                            {categories.map((category) => (
+                                <option key={category.slug} value={category.slug}>
+                                    {category.name}
+                                </option>
+                            ))}
+                        </select>
+
+                        <Input
+                            value={search}
+                            onChange={(event) => setSearch(event.target.value)}
+                            placeholder="Chercher un nom…"
+                            className="w-56"
+                        />
+                    </div>
                 </div>
 
                 {heroes.data.length === 0 ? (
                     <div className="rounded-xl border border-sidebar-border/70 p-8 text-center text-sm text-muted-foreground dark:border-sidebar-border">
-                        Aucune fiche pour le moment.
+                        {hasFilters
+                            ? 'Aucune fiche ne correspond a ces filtres.'
+                            : 'Aucune fiche pour le moment.'}
                     </div>
                 ) : (
                     <div className="overflow-hidden rounded-xl border border-sidebar-border/70 dark:border-sidebar-border">
@@ -79,6 +196,7 @@ export default function HeroesIndex({ heroes }: Props) {
                             <thead className="border-b border-sidebar-border/70 bg-muted/40 dark:border-sidebar-border">
                                 <tr className="text-left">
                                     <th className="px-4 py-2.5 font-medium">Nom</th>
+                                    <th className="px-4 py-2.5 font-medium">Categorie</th>
                                     <th className="px-4 py-2.5 font-medium">Dates</th>
                                     <th className="px-4 py-2.5 font-medium">Statut</th>
                                     <th className="px-4 py-2.5 font-medium">Langues</th>
@@ -96,6 +214,10 @@ export default function HeroesIndex({ heroes }: Props) {
                                             <div className="text-xs text-muted-foreground">
                                                 {hero.slug}
                                             </div>
+                                        </td>
+
+                                        <td className="px-4 py-3 text-muted-foreground">
+                                            {categoryOf(hero)}
                                         </td>
 
                                         <td className="px-4 py-3 tabular-nums text-muted-foreground">
@@ -125,12 +247,86 @@ export default function HeroesIndex({ heroes }: Props) {
                 )}
 
                 {heroes.last_page > 1 && (
-                    <p className="text-sm text-muted-foreground">
-                        Page {heroes.current_page} sur {heroes.last_page}.
-                    </p>
+                    <Pagination current={heroes.current_page} last={heroes.last_page} filters={filters} />
                 )}
             </div>
         </>
+    );
+}
+
+/** Les filtres actifs, pour les reporter d'une requete a l'autre. */
+function queryFrom(filters: Props['filters']) {
+    return {
+        status: filters.status || undefined,
+        category: filters.category || undefined,
+        search: filters.search || undefined,
+    };
+}
+
+function FilterPill({
+    active,
+    onClick,
+    children,
+}: {
+    active: boolean;
+    onClick: () => void;
+    children: React.ReactNode;
+}) {
+    return (
+        <button
+            type="button"
+            onClick={onClick}
+            className={[
+                'rounded-lg px-3 py-1.5 text-sm transition-colors',
+                active
+                    ? 'bg-primary text-primary-foreground'
+                    : 'bg-muted text-muted-foreground hover:bg-muted/70',
+            ].join(' ')}
+        >
+            {children}
+        </button>
+    );
+}
+
+function Pagination({
+    current,
+    last,
+    filters,
+}: {
+    current: number;
+    last: number;
+    filters: Props['filters'];
+}) {
+    const query = queryFrom(filters);
+
+    function pageUrl(page: number): string {
+        const params = new URLSearchParams();
+
+        Object.entries({ ...query, page }).forEach(([key, value]) => {
+            if (value) params.set(key, String(value));
+        });
+
+        return `${adminHeroes().url}?${params.toString()}`;
+    }
+
+    return (
+        <div className="flex items-center gap-3 text-sm text-muted-foreground">
+            {current > 1 && (
+                <Link href={pageUrl(current - 1)} preserveScroll className="hover:text-foreground">
+                    Precedent
+                </Link>
+            )}
+
+            <span>
+                Page {current} sur {last}
+            </span>
+
+            {current < last && (
+                <Link href={pageUrl(current + 1)} preserveScroll className="hover:text-foreground">
+                    Suivant
+                </Link>
+            )}
+        </div>
     );
 }
 
