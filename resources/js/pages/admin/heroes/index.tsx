@@ -2,7 +2,7 @@ import { Head, Link, router } from '@inertiajs/react';
 import { useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
-import { index as adminHeroes } from '@/routes/admin/heroes';
+import { edit, index as adminHeroes } from '@/routes/admin/heroes';
 
 interface Translation {
     locale: string;
@@ -210,7 +210,12 @@ export default function HeroesIndex({ heroes, filters, categories, counts }: Pro
                                         className="border-b border-sidebar-border/40 last:border-0"
                                     >
                                         <td className="px-4 py-3">
-                                            <div className="font-medium">{nameOf(hero)}</div>
+                                            <Link
+                                                href={edit(hero.slug).url}
+                                                className="font-medium hover:underline"
+                                            >
+                                                {nameOf(hero)}
+                                            </Link>
                                             <div className="text-xs text-muted-foreground">
                                                 {hero.slug}
                                             </div>
@@ -247,7 +252,11 @@ export default function HeroesIndex({ heroes, filters, categories, counts }: Pro
                 )}
 
                 {heroes.last_page > 1 && (
-                    <Pagination current={heroes.current_page} last={heroes.last_page} filters={filters} />
+                    <Pagination
+                        current={heroes.current_page}
+                        last={heroes.last_page}
+                        filters={filters}
+                    />
                 )}
             </div>
         </>
