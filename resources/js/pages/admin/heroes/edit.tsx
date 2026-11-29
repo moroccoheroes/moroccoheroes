@@ -1,9 +1,16 @@
 import { Head, Link, router, useForm } from '@inertiajs/react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { index as adminHeroes, publish, unpublish, update } from '@/routes/admin/heroes';
+import {
+    edit,
+    index as adminHeroes,
+    publish,
+    research,
+    unpublish,
+    update,
+} from '@/routes/admin/heroes';
 
 interface LocaleConfig {
     name: string;
@@ -31,6 +38,7 @@ interface Props {
         death_year: number | null;
         is_alive: boolean;
         published_at: string | null;
+        updated_at: string | null;
         translations: Record<string, TranslationFields>;
         achievements: { year: number | null; type: string; title: string | null }[];
         sources: { url: string; title: string | null; is_verified: boolean }[];
@@ -39,6 +47,9 @@ interface Props {
     locales: Record<string, LocaleConfig>;
     missing: string[];
 }
+
+/** Intervalle entre deux coups d'oeil pendant qu'un job tourne. */
+const POLL_MS = 5000;
 
 export default function HeroEdit({ hero, categories, locales, missing }: Props) {
     const [locale, setLocale] = useState('fr');
@@ -116,6 +127,8 @@ export default function HeroEdit({ hero, categories, locales, missing }: Props) 
                         </Button>
                     </div>
                 </div>
+
+                <ResearchPanel hero={hero} />
 
                 {missing.length > 0 && hero.status !== 'published' && (
                     <div className="rounded-xl border border-sidebar-border/70 bg-muted/30 px-4 py-3 text-sm dark:border-sidebar-border">
@@ -317,6 +330,136 @@ export default function HeroEdit({ hero, categories, locales, missing }: Props) 
                 </div>
             </div>
         </>
+    );
+}
+
+/**
+ * Relancer la recherche depuis la fiche.
+ *
+ * Le job tourne en file d'attente : la reponse HTTP revient tout de
+ * suite, la fiche est reecrite une ou deux minutes plus tard. Le panneau
+ * surveille donc hero.updated_at jusqu'a ce qu'il bouge.
+ *
+ * Deux rechargements differents, et la distinction compte :
+ *
+ *   - pendant l'attente, un rechargement partiel (only: ['hero']) qui
+ *     laisse intactes les modifications en cours dans le formulaire ;
+ *   - une fois le job passe, une vraie visite avec preserveState: false,
+ *     pour que useForm reparte des nouvelles valeurs. Un rechargement
+ *     partiel aurait mis a jour les props sans toucher au formulaire :
+ *     la biographie serait en base et les champs resteraient vides.
+ */
+function ResearchPanel({ hero }: { hero: Props['hero'] }) {
+    const [open, setOpen] = useState(false);
+    const [context, setContext] = useState('');
+
+    // La date relevee au lancement. Tant que hero.updated_at lui est
+    // egal, le job n'a pas encore ecrit.
+    const [startedAt, setStartedAt] = useState<string | null>(null);
+
+    const running = startedAt !== null;
+
+    useEffect(() => {
+        if (startedAt === null) {
+            return;
+        }
+
+        if (hero.updated_at !== startedAt) {
+            setStartedAt(null);
+
+            // Remontage complet : le formulaire doit repartir de zero.
+            router.get(edit(hero.slug).url, {}, {
+                preserveState: false,
+                preserveScroll: true,
+            });
+
+            return;
+        }
+
+        const timer = setTimeout(() => {
+            router.reload({ only: ['hero', 'missing'] });
+        }, POLL_MS);
+
+        return () => clearTimeout(timer);
+    }, [startedAt, hero.updated_at, hero.slug]);
+
+    function launch() {
+        router.post(
+            research(hero.slug).url,
+            { context: context || undefined },
+            {
+                preserveScroll: true,
+                onSuccess: () => {
+                    setStartedAt(hero.updated_at);
+                    setOpen(false);
+                    setContext('');
+                },
+            },
+        );
+    }
+
+    if (running) {
+        return (
+            <div className="flex items-center gap-3 rounded-xl border border-sidebar-border/70 bg-muted/30 px-4 py-3 text-sm dark:border-sidebar-border">
+                <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-primary" />
+                <span>
+                    Recherche en cours. La page s'actualise d'elle-meme des que la fiche
+                    est reecrite — une ou deux minutes.
+                </span>
+                <button
+                    type="button"
+                    onClick={() => setStartedAt(null)}
+                    className="ml-auto shrink-0 text-muted-foreground hover:text-foreground"
+                >
+                    Arreter d'attendre
+                </button>
+            </div>
+        );
+    }
+
+    return (
+        <div className="rounded-xl border border-sidebar-border/70 px-4 py-3 dark:border-sidebar-border">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-sm">
+                    <p className="font-medium">Recherche documentaire</p>
+                    <p className="text-muted-foreground">
+                        Rejoue l'extraction et reecrit resume, biographie, palmares et
+                        sources.
+                        {hero.status === 'published' && (
+                            <span className="text-foreground">
+                                {' '}
+                                La fiche repassera en brouillon et devra etre republiee.
+                            </span>
+                        )}
+                    </p>
+                </div>
+
+                {open ? (
+                    <div className="flex items-center gap-2">
+                        <Input
+                            autoFocus
+                            value={context}
+                            onChange={(event) => setContext(event.target.value)}
+                            onKeyDown={(event) => event.key === 'Enter' && launch()}
+                            placeholder="Indice : athlete, ecrivain…"
+                            className="w-56"
+                        />
+                        <Button onClick={launch}>Lancer</Button>
+                        <button
+                            type="button"
+                            onClick={() => setOpen(false)}
+                            className="text-sm text-muted-foreground hover:text-foreground"
+                        >
+                            Annuler
+                        </button>
+                    </div>
+                ) : (
+                    <Button variant="secondary" onClick={() => setOpen(true)}>
+                        Relancer la recherche
+                    </Button>
+                )}
+            </div>
+        </div>
     );
 }
 

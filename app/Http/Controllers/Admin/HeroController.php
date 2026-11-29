@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\UpdateHeroRequest;
+use App\Jobs\ExtractHeroFromWeb;
 use App\Models\Category;
 use App\Models\Hero;
 use Illuminate\Http\RedirectResponse;
@@ -12,7 +13,7 @@ use Inertia\Inertia;
 use Inertia\Response;
 
 /**
- * Les fiches, cote administration : lister, relire, publier.
+ * Les fiches, cote administration : lister, relire, relancer, publier.
  *
  * La relecture est le seul moment ou un humain voit ce que le modele a
  * ecrit. Tout ce qui sort d'ici engage le Ministere, d'ou les conditions
@@ -84,6 +85,11 @@ class HeroController extends Controller
                 'is_alive' => (bool) $hero->is_alive,
                 'published_at' => $hero->published_at?->toDateString(),
 
+                // Sert de temoin a l'ecran : tant qu'il ne bouge pas, le
+                // job n'a rien reecrit. C'est la seule chose dont la page
+                // a besoin pour savoir quand s'actualiser.
+                'updated_at' => $hero->updated_at?->toIso8601String(),
+
                 // Toutes les langues, meme vides : le formulaire a besoin
                 // d'un onglet par langue, pas seulement des existantes.
                 'translations' => $this->translationFields($hero),
@@ -119,6 +125,35 @@ class HeroController extends Controller
     }
 
     /**
+     * Relance la recherche documentaire sur une fiche existante.
+     *
+     * Le meme job que l'ecran des demandes, lance depuis la fiche : le
+     * relecteur qui voit une biographie absente ou un palmares incomplet
+     * n'a plus besoin d'un terminal.
+     *
+     * Le nom transmis est celui du titre francais, pas le slug : c'est
+     * lui qui avait produit la fiche la premiere fois, et le meme nom
+     * redonne le meme slug, donc updateOrCreate retrouve cette fiche au
+     * lieu d'en creer une seconde.
+     */
+    public function research(Request $request, Hero $hero): RedirectResponse
+    {
+        $validated = $request->validate([
+            // Un indice court pour desambiguiser : « athlete », « ecrivain ».
+            'context' => ['nullable', 'string', 'max:200'],
+        ]);
+
+        $name = $this->searchableName($hero);
+
+        ExtractHeroFromWeb::dispatch($name, $validated['context'] ?? null);
+
+        return back()->with(
+            'success',
+            "Recherche relancee pour « {$name} ». Le resultat arrive dans une ou deux minutes.",
+        );
+    }
+
+    /**
      * Met la fiche en ligne, si elle est en etat.
      *
      * Les conditions sont verifiees ici et pas a l'enregistrement : on
@@ -146,6 +181,28 @@ class HeroController extends Controller
         $hero->update(['status' => 'draft']);
 
         return back()->with('success', 'Fiche repassee en brouillon.');
+    }
+
+    /**
+     * Le nom sous lequel chercher cette figure sur le web.
+     *
+     * Le francais d'abord, puis n'importe quelle langue renseignee, et le
+     * slug en dernier recours : « touria-chaoui » devient « touria chaoui »,
+     * ce qui reste une requete exploitable.
+     */
+    private function searchableName(Hero $hero): string
+    {
+        $hero->loadMissing('translations');
+
+        $french = $hero->translations->firstWhere('locale', self::PUBLISH_LOCALE)?->name;
+
+        if (filled($french)) {
+            return $french;
+        }
+
+        $any = $hero->translations->first(fn ($translation) => filled($translation->name))?->name;
+
+        return filled($any) ? $any : str_replace('-', ' ', $hero->slug);
     }
 
     /** @return string[] */

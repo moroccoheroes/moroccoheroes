@@ -56,6 +56,9 @@ Route::middleware(['auth', 'verified'])
 
         Route::post('heroes/{hero}/unpublish', [HeroController::class, 'unpublish'])
             ->name('heroes.unpublish');
+            
+            Route::post('heroes/{hero}/research', [HeroController::class, 'research'])
+    ->name('heroes.research');
     });
 
 require __DIR__.'/settings.php';
