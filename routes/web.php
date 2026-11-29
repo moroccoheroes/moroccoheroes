@@ -35,5 +35,19 @@ Route::middleware(['auth', 'verified'])
         Route::get('heroes', [HeroController::class, 'index'])
             ->name('heroes.index');
     });
+
+    Route::get('heroes/{hero}/edit', [HeroController::class, 'edit'])
+    ->name('heroes.edit');
+ 
+Route::patch('heroes/{hero}', [HeroController::class, 'update'])
+    ->name('heroes.update');
+ 
+Route::post('heroes/{hero}/publish', [HeroController::class, 'publish'])
+    ->name('heroes.publish');
+ 
+Route::post('heroes/{hero}/unpublish', [HeroController::class, 'unpublish'])
+    ->name('heroes.unpublish');
+ 
+
 require __DIR__.'/settings.php';
 ?>

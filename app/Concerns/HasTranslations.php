@@ -11,9 +11,9 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  *   $hero->tr('name', 'ar')        -> force l'arabe
  *   Hero::withTranslation()->get() -> evite le N+1
  *
- * Le fallback se fait CHAMP par CHAMP : si la fiche amazighe existe mais que
- * sa biographie est vide, on retombe sur la biographie francaise plutot que
- * de renvoyer du vide.
+ * Le fallback se fait CHAMP par CHAMP : si la fiche amazighe existe mais
+ * que sa biographie est vide, on retombe sur la biographie francaise
+ * plutot que de renvoyer du vide.
  */
 trait HasTranslations
 {
@@ -41,6 +41,37 @@ trait HasTranslations
         }
 
         return $this->translations->pluck($field)->filter()->first();
+    }
+
+    /**
+     * Ecrit les traductions fournies, une langue a la fois.
+     *
+     * Une langue dont tous les champs sont vides n'est pas enregistree, et
+     * sa ligne est supprimee si elle existait. Sans cela, tr() trouverait
+     * cette ligne vide, lirait null et renverrait null sans jamais essayer
+     * le francais : le fallback serait silencieusement casse.
+     *
+     * Le cas se presente des deux cotes : le modele renvoie toujours zgh
+     * entierement nul, et un relecteur peut vider une langue a la main.
+     *
+     * @param  array<string, array<string, mixed>>  $translations  indexe par locale
+     */
+    public function syncTranslations(array $translations): void
+    {
+        foreach ($translations as $locale => $fields) {
+            $fields = array_filter($fields, fn ($value) => filled($value));
+
+            if ($fields === []) {
+                $this->translations()->where('locale', $locale)->delete();
+
+                continue;
+            }
+
+            $this->translations()->updateOrCreate(['locale' => $locale], $fields);
+        }
+
+        // La relation en memoire date d'avant l'ecriture.
+        $this->unsetRelation('translations');
     }
 
     protected function translationModel(): string
