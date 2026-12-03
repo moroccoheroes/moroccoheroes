@@ -21,11 +21,14 @@ la file d'elle-même.
 ```
 Visiteur                              Administrateur
    │                                        │
-Recherche sans résultat                hero:requests
+Recherche sans résultat                /admin/requests
    │                                        │   la file, triée par demande
 HeroNotFound (événement)                    │
-   │                                   hero:search
+   │                                   « Lancer »  →  ExtractHeroFromWeb (job)
 RecordSearchRequest (listener)              │   recherche, extraction, brouillon
+   │                                        │
+   │                                   /admin/heroes/{slug}/edit
+   │                                        │   relecture, puis « Publier »
    │                                        │
    └──────▶  search_requests  ◀─────────────┘
              normalize() regroupe        resolveFor()
@@ -58,10 +61,14 @@ touch database/database.sqlite
 php artisan migrate --seed
 
 herd link
-npm run dev
+php artisan dev
 ```
 
 Le site est servi sur `http://moroccoheroes.test`.
+
+> `php artisan dev` lance ensemble le serveur, **le worker de file d'attente**
+> et Vite. Sans le worker, les recherches lancées depuis l'interface restent en
+> attente indéfiniment : le travail est déposé mais personne ne le prend.
 
 > `herd link` agit sur le dossier courant ; l'argument optionnel change le
 > sous-domaine, pas le chemin.
@@ -70,6 +77,7 @@ Le site est servi sur `http://moroccoheroes.test`.
 
 ```env
 DB_CONNECTION=sqlite
+QUEUE_CONNECTION=database
 
 APP_LOCALE=fr
 APP_FALLBACK_LOCALE=fr
@@ -89,7 +97,105 @@ l'appel avait dû être réécrit.
 
 ---
 
-## 3. Le moteur d'extraction
+## 3. L'espace d'administration
+
+Trois écrans, tous sous `auth` et préfixés `/admin`.
+
+| Route | Écran |
+|---|---|
+| `/admin/requests` | la file des demandes, par statut |
+| `/admin/heroes` | la liste des fiches, filtrable |
+| `/admin/heroes/{slug}/edit` | la relecture, une langue par onglet |
+
+### Les demandes
+
+Les lignes sont triées par nombre de demandes : l'administrateur voit d'abord ce
+que le public cherche le plus. Le bouton « Lancer » ouvre un champ de contexte —
+`athlète`, `écrivain`, `résistante` — qui est ajouté à la requête web. Un
+contexte précis change nettement la qualité des sources trouvées.
+
+Une recherche demande environ une minute, bien plus qu'une requête HTTP ne peut
+attendre. Le travail part donc en file d'attente et la main est rendue aussitôt.
+L'écran interroge le serveur toutes les cinq secondes **tant qu'une ligne est en
+cours**, et cesse de lui-même ensuite : il n'y a rien à désactiver à la main.
+
+### La liste des fiches
+
+Filtres par statut, par catégorie et par nom. La recherche porte sur la table
+des traductions, pas sur la table des fiches : taper un nom arabe doit trouver
+la fiche autant qu'un nom français. La frappe est amortie de 350 ms, sinon
+« Mernissi » enverrait huit requêtes.
+
+Chaque ligne porte quatre indicateurs — FR · AR · ZGH · EN. Une langue compte
+comme présente si elle a un nom **et** un résumé ; la biographie est signalée à
+part, car c'est le champ qui échoue le plus souvent à l'extraction et celui
+qu'on reprend à la main.
+
+### La relecture
+
+Un onglet par langue, avec `dir="rtl"` sur l'arabe. Palmarès et sources sont en
+lecture seule : ce sont des tables liées, et les modifier depuis ce formulaire
+demanderait une gestion de lignes dont la relecture n'a pas besoin aujourd'hui.
+
+Un bouton **« Relancer la recherche »** rejoue le pipeline sur la fiche, sans
+terminal. L'écran surveille `updated_at` et se recharge de lui-même quand le
+travail a écrit.
+
+### Ce qui bloque la publication
+
+```php
+private function missingForPublication(Hero $hero): array
+{
+    return array_values(array_filter([
+        blank($french?->name)       ? 'nom en francais'    : null,
+        blank($french?->summary)    ? 'resume en francais' : null,
+        $hero->sources->isEmpty()   ? 'au moins une source': null,
+        $hero->category_id === null ? 'une categorie'      : null,
+    ]));
+}
+```
+
+Ces conditions sont vérifiées **à la publication, pas à l'enregistrement**. Un
+relecteur doit pouvoir sauvegarder une fiche à moitié corrigée et y revenir le
+lendemain ; s'il fallait une fiche complète pour enregistrer, il perdrait son
+travail ou saisirait n'importe quoi pour passer la validation. Les exigences
+portent donc sur le seul moment où elles engagent quelque chose : la mise en
+ligne.
+
+Le bouton « Publier » est désactivé tant qu'il manque quelque chose, et dit quoi
+au survol.
+
+---
+
+## 4. Le travail en file d'attente
+
+```php
+class ExtractHeroFromWeb implements ShouldQueue
+{
+    public int $timeout = 300;
+    public int $tries   = 2;
+    public int $backoff = 120;
+}
+```
+
+Le job enveloppe `HeroResearchService`, qui est le même code que celui appelé par
+`hero:search`. Le service ignore qui l'appelle : il signale son avancement par un
+`$report`, que la commande transforme en lignes de terminal et que le job
+ignore. Séparer le travail de son compte rendu évite d'avoir deux copies du
+pipeline qui divergeront à la première correction.
+
+Quand le job échoue définitivement, `failed()` remet la demande en `pending` et
+écrit la raison dans `review_note`. L'administrateur voit donc l'échec et son
+motif à l'endroit même où il relancera.
+
+> **Une fiche publiée qu'on relance repasse en brouillon.** `HeroPersister` écrit
+> `status = 'draft'` en dur, à chaque écriture. Ce n'est pas un défaut : du texte
+> produit par un modèle ne retourne jamais en ligne sans qu'un humain l'ait relu.
+> L'écran prévient avant le clic.
+
+---
+
+## 5. Le moteur d'extraction
 
 ```bash
 php artisan hero:search "Nezha Bidouane" --context="athlete 400m haies" [--force]
@@ -139,27 +245,28 @@ soit le modèle et quelles que soient les instructions.
 
 Séparer en deux appels donne à chacun une tâche et une seule. Le second reçoit
 un contexte plus court et réessaie avec une attente croissante en cas de
-limitation de débit. Si la biographie échoue malgré tout, la commande avertit et
+limitation de débit. Si la biographie échoue malgré tout, le pipeline avertit et
 continue : une fiche sans biographie reste exploitable.
+
+### Le contexte est réparti, pas tronqué d'un bloc
+
+Le plafond de contexte a été abaissé de 18 000 à 12 000 caractères après une
+série d'échecs : à la limite haute, le modèle renvoyait du JSON invalide plutôt
+qu'un refus franc. Tronquer l'ensemble laissait aussi une dernière source coupée
+en plein milieu, et un texte interrompu ajouté à un schéma strict suffit à faire
+déraper la génération. Chaque source reçoit donc sa part du plafond et se
+termine proprement.
 
 ---
 
-## 4. La file des demandes
+## 6. La file des demandes
 
 ```bash
 php artisan hero:requests [--status=pending] [--limit=15]
 ```
 
-```
-  Demandes — pending                              3 affichées sur 3
-
-  #1  Fatima Mernissi                             5x   il y a 18 minutes
-  #3  Leila Abouzeid                              2x   il y a 17 minutes
-  #4  Touria Chaoui                               1x   il y a 17 minutes
-
-  Traiter la plus demandée :
-  php artisan hero:search "Fatima Mernissi"
-```
+La commande reste utile en déploiement ou pour un diagnostic rapide ; l'écran
+`/admin/requests` lit la même file, par les mêmes scopes du modèle.
 
 ### Un événement, pas un appel direct
 
@@ -199,7 +306,7 @@ demandent des règles dédiées et attendent la recherche sémantique.
 
 ---
 
-## 5. Le multilingue
+## 7. Le multilingue
 
 Le texte vit dans des tables dédiées (`hero_translations`,
 `category_translations`), une ligne par langue. Une colonne JSON aurait été plus
@@ -210,10 +317,12 @@ Le trait `app/Concerns/HasTranslations.php` fournit `tr('champ')` avec un
 **fallback champ par champ** : si la fiche amazighe existe mais que sa
 biographie est vide, la biographie française s'affiche plutôt qu'un blanc.
 
-`HeroPersister` n'écrit jamais une ligne de traduction entièrement vide. Le
-modèle renvoie `zgh` avec tous ses champs à `null` ; insérer cette ligne
-casserait le fallback, qui la trouverait et renverrait `null` sans jamais
-essayer le français.
+`syncTranslations()` vit dans le même trait, et c'est par là qu'écrivent **à la
+fois** le pipeline et le formulaire de relecture. Une ligne de traduction
+entièrement vide n'est jamais écrite : elle serait pire que pas de ligne du
+tout, car le fallback la trouverait, y lirait `null` et renverrait `null` sans
+jamais essayer le français. Le repli par champ ne fonctionne que si l'absence
+est une vraie absence.
 
 Le tamazight s'écrit en tifinagh (`zgh`), de gauche à droite, police
 *Noto Sans Tifinagh*. L'extraction laisse ces champs vides : la transcription
@@ -222,7 +331,7 @@ par un modèle. Elle est saisie à la main après validation.
 
 ---
 
-## 6. Schéma de données
+## 8. Schéma de données
 
 | Table | Rôle |
 |---|---|
@@ -242,15 +351,20 @@ par un modèle. Elle est saisie à la main après validation.
 
 ### Idempotence
 
-`hero:search` peut être relancée sur une fiche existante pour l'enrichir. Chaque
+Le pipeline peut être relancé sur une fiche existante pour l'enrichir. Chaque
 méthode d'enregistrement gère la reprise à sa manière : `updateOrCreate` sur la
 locale pour les traductions, suppression puis recréation pour le palmarès,
-suppression sélective pour les sources — afin qu'une source déjà validée par un
-modérateur conserve son statut.
+suppression **sélective** pour les sources — afin qu'une source déjà validée par
+un modérateur conserve son statut.
+
+La relance depuis l'interface transmet le **nom français**, pas l'identifiant :
+le pipeline enregistre par `updateOrCreate` sur un identifiant que le modèle
+déduit du nom, et le même nom redonne le même identifiant. Transmettre autre
+chose ouvrirait la porte à une seconde fiche pour la même personne.
 
 ---
 
-## 7. Garde-fous
+## 9. Garde-fous
 
 `status = 'draft'` est écrit en dur, pas lu depuis la réponse du modèle. Chaque
 fiche cite ses sources, avec `is_verified = false` tant qu'un humain ne les a pas
@@ -261,6 +375,12 @@ doute. Cette règle tient : sur une recherche dont les sources ne contenaient
 aucune information biographique, le modèle a renvoyé un palmarès vide plutôt que
 de le combler.
 
+Les routes d'administration vivent **dans** un groupe `auth` préfixé `/admin`.
+Écrire une route après la fermeture du groupe la rend accessible sans préfixe,
+sans nom — et sans authentification. C'est arrivé sur quatre routes, et aucune
+page cassée ne l'a signalé : `php artisan route:list --path=admin` est la seule
+vérification qui le montre.
+
 L'agent conversationnel est désactivé par défaut (`ai_chat_enabled = false`) et
 s'active fiche par fiche. Pour une personne vivante, `ai_chat_mode` reste
 `biographical` : l'agent parle *de* la personne, il ne se fait pas passer *pour*
@@ -268,29 +388,33 @@ elle. La règle est portée par le schéma, pas seulement par le prompt.
 
 ---
 
-## 8. Feuille de route
+## 10. Feuille de route
 
 - [x] **Sprint 1** — Schéma de données, models, seeders, socle multilingue
 - [x] **Sprint 2** — Configuration multilingue, tamazight, switcher de langue
 - [x] **Sprint 3** — Moteur d'extraction : `hero:search`, agents, persistance
 - [x] **Sprint 4** — File des demandes : événement, listener, résolution
-- [ ] **Sprint 5** — Espace administrateur : demandes, brouillons, publication
+- [x] **Sprint 5** — Espace administrateur : demandes, relecture, publication
 - [ ] **Sprint 6** — Front public : recherche, fiche héros, i18n, RTL
 - [ ] **Sprint 7** — Déploiement (Laravel Forge) et intégration continue
 - [ ] **Sprint 8** — Recherche sémantique et agent conversationnel sourcé
 
 ---
 
-## 9. Commandes utiles
+## 11. Commandes utiles
 
 ```bash
+php artisan dev                 # serveur + worker + Vite
+php artisan wayfinder:generate  # helpers de routes typés, après toute route ajoutée
+php artisan route:list --path=admin
+
 php artisan hero:search "Nawal El Moutawakel" --context="athlete championne olympique"
 php artisan hero:requests
 php artisan hero:requests --status=resolved
-php artisan migrate:fresh --seed
+
+php artisan queue:work          # si le worker est lancé à part
+php artisan queue:failed
 php artisan optimize:clear
-php artisan tinker
-npm run dev
 ```
 
 Vérifier le multilingue :
@@ -309,30 +433,48 @@ App\Events\HeroNotFound::dispatch('  SAÏD  AOUITA ');
 App\Models\SearchRequest::first()->hits_count;   // 2
 ```
 
+Déposer un travail depuis tinker — `::dispatch()` seul ne suffit pas, l'objet
+`PendingDispatch` reste en vie dans `$_` et son destructeur ne s'exécute jamais :
+
+```php
+Bus::dispatch(new App\Jobs\ExtractHeroFromWeb('Touria Chaoui', 'aviatrice'));
+```
+
 ---
 
-## 10. Structure
+## 12. Structure
 
 ```
 app/
   Ai/Agents/
-    HeroExtractor.php             fiche structurée (schéma strict)
-    BiographyWriter.php           biographie longue, trois langues
-  Concerns/HasTranslations.php    trait de traduction, fallback par champ
+    HeroExtractor.php                 fiche structurée (schéma strict)
+    BiographyWriter.php               biographie longue, trois langues
+  Concerns/HasTranslations.php        traduction : lecture avec fallback, écriture
   Console/Commands/
-    SearchHero.php                orchestration du pipeline
-    ListSearchRequests.php        file des demandes
-  Events/HeroNotFound.php         recherche restée sans résultat
+    SearchHero.php                    le pipeline depuis le terminal
+    ListSearchRequests.php            la file depuis le terminal
+  Events/HeroNotFound.php             recherche restée sans résultat
   Listeners/RecordSearchRequest.php
-  Http/Middleware/SetLocale.php   résolution de la langue
-  Models/                         Hero, Category, SearchRequest, …
+  Http/
+    Controllers/Admin/
+      SearchRequestController.php     la file, et le dépôt du job
+      HeroController.php              liste, relecture, relance, publication
+    Requests/Admin/UpdateHeroRequest.php
+    Middleware/SetLocale.php          résolution de la langue
+  Jobs/ExtractHeroFromWeb.php         le pipeline en file d'attente
+  Models/                             Hero, Category, SearchRequest, …
   Services/
-    WebSearchService.php          recherche web, pertinence, premier filtrage
-    ContentCleaner.php            réduction du HTML brut
-    HeroPersister.php             écriture en base, en transaction
-config/ai.php                     fournisseurs et modèles
-config/locales.php                langues supportées
-database/migrations/              migrations métier
-database/seeders/                 catégories et fiches de démonstration
-resources/js/                     application React (Inertia)
+    WebSearchService.php              recherche web, pertinence, premier filtrage
+    ContentCleaner.php                réduction du HTML brut
+    HeroResearchService.php           le pipeline, indépendant de son appelant
+    HeroPersister.php                 écriture en base, en transaction
+config/ai.php                         fournisseurs et modèles
+config/locales.php                    langues supportées
+database/migrations/                  migrations métier
+database/seeders/                     catégories et fiches de démonstration
+resources/js/pages/admin/
+  requests/index.tsx                  la file, avec sondage auto-arrêté
+  heroes/index.tsx                    la liste, filtres et indicateurs
+  heroes/edit.tsx                     la relecture, un onglet par langue
+routes/web.php                        groupe auth + préfixe /admin
 ```
